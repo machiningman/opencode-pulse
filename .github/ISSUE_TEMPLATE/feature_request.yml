@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement to Pulse.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe a typical session without including private information.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How could Pulse help?
+      description: Include where you would expect to find the feature and how it would work.
+    validations:
+      required: true

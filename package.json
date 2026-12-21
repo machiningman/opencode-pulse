@@ -1,0 +1,35 @@
+{
+  "name": "opencode-pulse",
+  "productName": "OpenCode Pulse",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/app/main.mjs",
+  "scripts": {
+    "build": "tsc && node build.mjs",
+    "package": "npm run build && node package.mjs",
+    "smoke": "node build.mjs --demo && node tests/smoke.mjs",
+    "start": "npm run build && electron .",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.3.2",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@opencode/client": "^2.6.6",
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^42.11.18",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2"
+  }
+}

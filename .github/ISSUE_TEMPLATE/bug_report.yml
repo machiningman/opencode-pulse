@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a problem with the widget or session tracking.
+body:
+  - type: markdown
+    attributes:
+      value: "This report will be public. Use sample task names. Remove credentials, prompts, paths and private project details from any screenshots."
+  - type: input
+    id: versions
+    attributes:
+      label: Pulse, OpenCode and Windows versions
+      description: Include the release tag or source revision and the output of `opencode --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the view mode and whether you use the local shared service.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect, and what happened?
+    validations:
+      required: true
