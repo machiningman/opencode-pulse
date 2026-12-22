@@ -11,9 +11,11 @@ export function fit(r: Rect, area: Rect) {
 
 type BranchState = { status: Status; children: BranchState[] };
 export function visibleStatus(row: BranchState): Status {
-  return row.children.some((child) => visibleStatus(child) === "input")
-    ? "input"
-    : row.status;
+  const children = row.children.map(visibleStatus);
+  if (children.includes("input")) return "input";
+  if (row.status === "delegating" && children.includes("background"))
+    return "background";
+  return row.status;
 }
 
 export function summary(statuses: Status[]) {
@@ -28,6 +30,7 @@ export function summary(statuses: Status[]) {
 export type Mode = "compact" | "detail" | "mini";
 export type State = Snapshot & { mode: Mode; pinned: boolean };
 export interface Bridge {
+  markRead: (id: string, idle: number) => Promise<boolean>;
   listen: (fn: (s: State) => void) => () => void;
   measure: (mode: Mode, width: number, height: number) => void;
   move: (x: number, y: number) => void;

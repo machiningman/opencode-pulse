@@ -1,7 +1,7 @@
 {
   "name": "opencode-pulse",
   "productName": "OpenCode Pulse",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "MIT",
   "type": "module",

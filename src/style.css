@@ -88,11 +88,14 @@ button:focus-visible {
   --color: #ff868a;
 }
 .finished {
-  --color: #86baff;
+  --color: #80efa8;
 }
 .interrupted,
 .unknown {
   --color: #afaebc;
+}
+.background {
+  --color: #70d7fa;
 }
 .delegating,
 .compacting {
@@ -110,6 +113,13 @@ main {
 }
 .session:hover {
   background: #ffffff03;
+}
+.session:has(> .finished) {
+  background: #143628;
+  box-shadow: inset 3px 0 #65dd94;
+}
+.session:has(> .finished):hover {
+  background: #19432f;
 }
 .top {
   gap: 7px;
@@ -166,6 +176,14 @@ time,
 .activity {
   margin: 2px 0 0 46px;
   color: #c6cdd8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace {
+  margin: 2px 0 0 46px;
+  color: #a3b1ca;
+  font: 11.5px Plex, monospace;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

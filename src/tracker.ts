@@ -1,6 +1,7 @@
 import { win32 } from "node:path";
 import type {
   JobInfo,
+  JobShell,
   JobSubagent,
   OpenCodeEvent,
   SessionInfo,
@@ -18,6 +19,18 @@ type Assignment = Pick<
   JobSubagent,
   "id" | "agent" | "description" | "status"
 > & { start: number; listed: boolean };
+type Shell = {
+  shellID: string;
+  start: number;
+  durableStart?: number;
+  status: JobShell["status"] | "missing";
+  revision: number;
+  observed: boolean;
+  lastRunning: number;
+  end?: number;
+  recheckAt?: number;
+  unresolved?: boolean;
+};
 interface Session {
   id: string;
   parent?: string;
@@ -29,6 +42,9 @@ interface Session {
   created: number;
   seen: boolean;
   start?: number;
+  turnStarted?: number;
+  viewed?: number;
+  archived?: boolean;
   outcome?: { status: Outcome; at: number };
   publishedEnd?: number;
   phase: "idle" | "working" | "retrying" | "compacting";
@@ -36,6 +52,7 @@ interface Session {
   tools: Map<string, Tool>;
   pending: Record<RequestKind, Set<string>>;
   assignment?: Assignment;
+  shells: Map<string, Shell>;
   jobRevision?: number;
   firstDispatch?: number;
   changed: number;
@@ -46,6 +63,8 @@ export interface Sample {
   active: ReadonlySet<string>;
   sessions: readonly SessionInfo[];
   jobs?: readonly JobInfo[];
+  shellJobs?: readonly JobShell[];
+  deliveries?: Map<string, { jobID: string; shellID: string; at: number }[]>;
   pending?: ReadonlyMap<string, Pending>;
   messages?: ReadonlyMap<string, SessionMessageInfo | undefined>;
   projects?: ReadonlyMap<string, string>;
@@ -57,6 +76,15 @@ const outcomeFor = {
   interrupted: "interrupted",
 } as const;
 const toolKey = (message: string, id: string) => `${message}/${id}`;
+// Terminal updates precede the result notification and possible automatic resume.
+const shellQuietPeriod = 1_500;
+const shellGeneration = (owner: string, id: string, start: number) =>
+  JSON.stringify([owner, id, start]);
+const shellOutstanding = (shell: Shell): boolean =>
+  shell.observed &&
+  (shell.status === "running" ||
+    shell.unresolved === true ||
+    shell.recheckAt !== undefined);
 const label = (text: string | undefined) =>
   text
     ?.trim()
@@ -144,17 +172,52 @@ export class Tracker {
     return [...this.sessions.values()]
       .filter(
         (node) =>
-          node.seen &&
-          (!node.outcome ||
-            now - node.outcome.at < (node.parent ? 15_000 : 120_000)),
+          [...node.shells.values()].some(shellOutstanding) ||
+          (node.seen &&
+            (!node.outcome ||
+              now - node.outcome.at < (node.parent ? 15_000 : 120_000))),
       )
       .map((node) => node.id);
+  }
+
+  missingShellOwners(list: readonly JobShell[]) {
+    const owners = new Set<string>();
+    for (const node of this.sessions.values()) {
+      for (const [id, shell] of node.shells) {
+        if (
+          (shell.status === "running" || shell.unresolved) &&
+          !list.some(
+            (j) =>
+              j.sessionID === node.id &&
+              j.id === id &&
+              j.shellID === shell.shellID,
+          )
+        )
+          owners.add(node.id);
+      }
+    }
+    return owners;
+  }
+
+  nextShellCheck(now: number): number {
+    let next = Infinity;
+    for (const node of this.sessions.values())
+      for (const shell of node.shells.values())
+        if (shell.recheckAt !== undefined && shell.recheckAt > now)
+          next = Math.min(next, shell.recheckAt - now);
+    return next;
   }
 
   resetObservations() {
     for (const node of this.sessions.values()) {
       if (!node.outcome) this.clearActivity(node);
     }
+  }
+
+  completedRoots() {
+    return [...this.sessions.values()]
+      .filter((node) => !node.parent && node.outcome?.status === "finished")
+      .map((node) => node.id);
   }
 
   private node(id: string, at: number): Session {
@@ -168,6 +231,7 @@ export class Tracker {
         activity: "",
         tools: new Map(),
         pending: { forms: new Set(), permissions: new Set() },
+        shells: new Map(),
         changed: 0,
       };
       this.sessions.set(id, node);
@@ -201,6 +265,57 @@ export class Tracker {
     node.seen = true;
     node.outcome = { status, at };
     this.clearActivity(node);
+  }
+
+  private shell(
+    job: JobShell,
+    at: number,
+    revision?: number,
+    checkpoint = Infinity,
+  ) {
+    if (job.persistent === true || this.deleted.has(job.sessionID)) return;
+    const node = this.node(job.sessionID, job.time.started);
+    const prior = node.shells.get(job.id);
+    if (prior && prior.start > job.time.started) return;
+    const current = prior?.start === job.time.started ? prior : undefined;
+    if (
+      current &&
+      current.status !== "running" &&
+      current.status !== "missing"
+    ) {
+      // The live stream includes some terminal-only foreground shells. Keep a
+      // tombstone, but only a background listing or running update confirms one
+      // of these was backgrounded.
+      if (
+        !current.observed &&
+        (revision === undefined || job.status === "running")
+      ) {
+        current.observed = true;
+        current.revision = revision ?? current.revision;
+        current.recheckAt = Math.max(at, current.end ?? at) + shellQuietPeriod;
+      }
+      return;
+    }
+    if ((prior?.revision ?? 0) > checkpoint) return;
+    const observed =
+      job.status === "running" || revision === undefined || !!current?.observed;
+    node.shells.set(job.id, {
+      shellID: job.shellID,
+      start: job.time.started,
+      durableStart: current?.durableStart,
+      status: job.status,
+      revision: revision ?? prior?.revision ?? 0,
+      observed,
+      lastRunning:
+        job.status === "running"
+          ? Math.max(at, current?.lastRunning ?? 0)
+          : (current?.lastRunning ?? 0),
+      end: job.status === "running" ? undefined : (job.time.completed ?? at),
+      recheckAt:
+        observed && job.status !== "running"
+          ? Math.max(at, job.time.completed ?? at) + shellQuietPeriod
+          : undefined,
+    });
   }
 
   private job(job: JobSubagent, at: number, revision?: number) {
@@ -275,6 +390,8 @@ export class Tracker {
     if (event.type === "experimental.job.updated") {
       if (event.data.info.kind === "subagent")
         this.job(event.data.info, event.created, ++this.revision);
+      else if (event.data.info.kind === "shell")
+        this.shell(event.data.info, event.created, ++this.revision);
       return;
     }
     if (event.type === "form.created") {
@@ -310,6 +427,13 @@ export class Tracker {
     node.changed = ++this.revision;
     node.directory ??= event.location?.directory;
     switch (event.type) {
+      case "session.viewed":
+        node.viewed = Math.max(node.viewed ?? 0, event.data.idle);
+        break;
+      case "session.archived":
+      case "session.unarchived":
+        node.archived = event.type === "session.archived";
+        break;
       case "session.created":
         node.parent = event.data.parentID;
         node.directory = event.data.location.directory;
@@ -333,6 +457,7 @@ export class Tracker {
         node.model = event.data.model;
         break;
       case "session.execution.started":
+        node.turnStarted = at;
         this.begin(
           node,
           node.assignment?.listed ? node.assignment.start : at,
@@ -453,7 +578,7 @@ export class Tracker {
     }
   }
 
-  reconcile(sample: Sample, checkpoint: number, now: number) {
+  reconcile(sample: Sample, checkpoint: number, now: number, sampledAt = now) {
     const fresh = (id: string) =>
       !this.deleted.has(id) &&
       (this.sessions.get(id)?.changed ?? 0) <= checkpoint;
@@ -481,7 +606,65 @@ export class Tracker {
         }
       }
     }
-    const detailed = new Set(sample.sessions.map(({ id }) => id));
+    const detailed = new Map(sample.sessions.map((info) => [info.id, info]));
+    const listedShells = new Set<string>();
+    if (sample.shellJobs) {
+      const running = new Set<string>();
+      for (const job of sample.shellJobs) {
+        if (job.persistent === true) continue;
+        const current = this.sessions.get(job.sessionID)?.shells.get(job.id);
+        // v2.6.6 may reattach the same shell capture with a new live start
+        // while its durable job row retains the original start. Retained
+        // results must also overlap the reattached capture to establish an alias.
+        if (
+          current?.shellID === job.shellID &&
+          current.revision <= checkpoint &&
+          job.time.started < current.start &&
+          (job.status === "running" ||
+            (job.time.completed ?? -1) >= current.start)
+        )
+          current.durableStart = job.time.started;
+        const start =
+          current?.shellID === job.shellID &&
+          current.durableStart === job.time.started
+            ? current.start
+            : job.time.started;
+        const key = shellGeneration(job.sessionID, job.id, start);
+        listedShells.add(key);
+        if (job.status === "running") running.add(key);
+        this.shell(
+          start === job.time.started
+            ? job
+            : { ...job, time: { ...job.time, started: start } },
+          sampledAt,
+          undefined,
+          checkpoint,
+        );
+      }
+      for (const node of this.sessions.values()) {
+        for (const [id, shell] of node.shells) {
+          if (
+            shell.revision <= checkpoint &&
+            shell.status === "running" &&
+            !running.has(shellGeneration(node.id, id, shell.start))
+          ) {
+            // A result can already have been consumed between connections. No
+            // running entry is not proof of the command's or turn's outcome.
+            shell.status = "missing";
+            shell.unresolved = true;
+          }
+        }
+      }
+    }
+    const backgroundTree = new Set<string>();
+    for (const node of this.sessions.values()) {
+      if (![...node.shells.values()].some(shellOutstanding)) continue;
+      let id: string | undefined = node.id;
+      while (id && !backgroundTree.has(id)) {
+        backgroundTree.add(id);
+        id = detailed.get(id)?.parentID ?? this.sessions.get(id)?.parent;
+      }
+    }
     for (const id of sample.active) {
       if (fresh(id) && !detailed.has(id)) {
         const node = this.node(id, now);
@@ -491,6 +674,8 @@ export class Tracker {
     for (const info of sample.sessions) {
       if (this.deleted.has(info.id)) continue;
       const node = this.node(info.id, info.time.created);
+      if (info.time.viewed !== undefined)
+        node.viewed = Math.max(node.viewed ?? 0, info.time.viewed);
       if (!fresh(info.id)) {
         // Keep live changes, but fill any gaps when attaching to an already running session.
         node.parent ??= info.parentID;
@@ -502,6 +687,7 @@ export class Tracker {
         continue;
       }
       node.created = info.time.created;
+      node.archived = info.time.archived !== undefined;
       node.parent =
         info.parentID ?? (node.assignment ? node.parent : undefined);
       node.directory = info.location.directory;
@@ -511,6 +697,8 @@ export class Tracker {
       node.model = info.model ?? node.model;
       const busy = info.time.busy;
       const idle = info.time.idle;
+      if (busy !== undefined)
+        node.turnStarted = Math.max(busy, node.turnStarted ?? busy);
       if (sample.active.has(node.id)) {
         if (!node.outcome || (busy !== undefined && busy > node.outcome.at)) {
           this.begin(node, busy ?? now);
@@ -525,19 +713,49 @@ export class Tracker {
             (busy === undefined || idle >= busy) &&
             idle >= (node.start ?? 0) &&
             (node.outcome ||
+              (!node.parent && info.outcome === "succeeded") ||
               node.seen ||
+              backgroundTree.has(node.id) ||
               idle >= now - (node.parent ? 15_000 : 120_000))
           ) {
-            if (
-              !node.outcome ||
-              (busy !== undefined && busy > node.outcome.at)
-            ) {
+            if (!node.outcome || idle > node.outcome.at) {
               node.start = busy ?? node.start ?? info.time.created;
               this.finish(node, outcomeFor[info.outcome], idle);
             }
           } else if (node.seen && !node.outcome) {
             this.clearActivity(node, false);
           }
+        } else if ([...node.shells.values()].some(shellOutstanding)) {
+          this.clearActivity(node, false);
+        }
+      }
+      if (sample.shellJobs) {
+        for (const [id, shell] of node.shells) {
+          if (shell.revision > checkpoint) continue;
+          // A retained terminal job can still be waiting to admit its notice.
+          if (
+            shell.recheckAt !== undefined &&
+            sampledAt >= shell.recheckAt &&
+            !listedShells.has(shellGeneration(node.id, id, shell.start))
+          )
+            shell.recheckAt = undefined;
+          if (
+            shell.unresolved &&
+            node.outcome &&
+            node.outcome.at >= shell.lastRunning &&
+            (node.outcome.status !== "finished" ||
+              (node.turnStarted ?? 0) > shell.lastRunning ||
+              sample.deliveries
+                ?.get(node.id)
+                ?.some(
+                  (d) =>
+                    d.jobID === id &&
+                    d.shellID === shell.shellID &&
+                    d.at >= shell.start &&
+                    d.at <= node.outcome!.at,
+                ))
+          )
+            shell.unresolved = false;
         }
       }
     }
@@ -616,8 +834,21 @@ export class Tracker {
         )
         .map(({ row }) => row);
       const descendantsActive = results.some(({ unsettled }) => unsettled);
+      const shells = [...node.shells.values()];
+      const background = shells
+        .filter((shell) => shell.status === "running")
+        .map(({ start, durableStart }) => ({
+          name: "Background command",
+          start: durableStart ?? start,
+        }))
+        .sort((a, b) => a.start - b.start);
+      const shellPending = shells.some(shellOutstanding);
+      const shellHandoff = shells.some(
+        (shell) => shell.recheckAt !== undefined,
+      );
       const end = Math.max(
         node.outcome?.at ?? 0,
+        ...shells.map((shell) => (shell.observed ? (shell.end ?? 0) : 0)),
         ...results.map(({ ended }) => ended),
       );
       const sticky =
@@ -629,6 +860,7 @@ export class Tracker {
         node.outcome?.status === "finished";
       const unsettled =
         unconfirmed ||
+        shellPending ||
         descendantsActive ||
         node.pending.permissions.size > 0 ||
         node.pending.forms.size > 0 ||
@@ -636,9 +868,20 @@ export class Tracker {
       if (unsettled) node.publishedEnd = undefined;
       else if (connected && node.outcome) node.publishedEnd = end;
       const finished = node.outcome && node.publishedEnd !== undefined;
+      // A TUI view acknowledges the root's idle time, not the later aggregate
+      // end of its workers. Never clear a tree while it still owns work.
       if (
-        (!node.seen && !children.length) ||
-        (finished && !sticky && now - end >= (root ? 120_000 : 15_000))
+        root &&
+        finished &&
+        node.outcome?.status === "finished" &&
+        (node.archived || (node.viewed ?? -1) >= node.outcome.at)
+      ) {
+        if (now - end >= 120_000) drop(node);
+        return { unsettled, ended: end, sticky };
+      }
+      if (
+        (!node.seen && !children.length && !shellPending) ||
+        (!root && finished && !sticky && now - end >= 15_000)
       ) {
         if (
           !unsettled &&
@@ -670,36 +913,57 @@ export class Tracker {
       } else if (node.phase === "compacting" || node.phase === "retrying") {
         status = node.phase;
         activity = node.activity;
+      } else if (node.phase === "idle" && (background.length || shellHandoff)) {
+        status = "background";
+        activity = background.length
+          ? `Waiting for ${background.length === 1 ? "a background command" : `${background.length} background commands`}`
+          : "Waiting for command result";
       } else if (descendantsActive) {
         status = "delegating";
         activity =
           tool && tool.activity !== "Dispatching agents"
             ? tool.activity
             : node.activity || "Waiting for agents";
-      } else if (node.phase === "working" || node.assignment?.listed) {
+      } else if (
+        node.phase === "working" ||
+        (node.assignment?.listed && !shellPending)
+      ) {
         status = "working";
         activity = tool?.activity || node.activity || "Working";
       }
+      const folder = fileName(node.directory);
+      const name = root
+        ? fileName(node.project && this.projects.get(node.project)) ||
+          folder ||
+          "OpenCode"
+        : label(node.assignment?.agent ?? node.agent) || "Subagent";
+      const workspace =
+        folder && folder.toLowerCase() !== name.toLowerCase()
+          ? `${name} · ${folder}`
+          : name;
       return {
         row: {
           id: node.id,
           model: node.model?.id
             ? [node.model.id, node.model.variant].filter(Boolean).join(" · ")
             : undefined,
-          name: root
-            ? fileName(
-                (node.project && this.projects.get(node.project)) ||
-                  node.directory,
-              ) || "OpenCode"
-            : label(node.assignment?.agent ?? node.agent) || "Subagent",
-          task:
-            label(
-              (root ? undefined : node.assignment?.description) ?? node.title,
-            ) || (root ? "Untitled session" : "Delegated task"),
+          name,
+          workspace: root ? workspace : undefined,
+          directory: root ? node.directory : undefined,
+          task: root
+            ? node.title?.trim().replace(/[\x00-\x1f\x7f]+/g, " ") || name
+            : label(node.assignment?.description ?? node.title) ||
+              "Delegated task",
           activity,
+          background: background.length ? background : undefined,
           status,
-          start: node.start ?? children[0]?.start ?? node.created,
+          start:
+            node.start ??
+            background[0]?.start ??
+            children[0]?.start ??
+            node.created,
           end: finished ? node.publishedEnd : undefined,
+          idle: root && finished ? node.outcome?.at : undefined,
           children,
         },
         unsettled,
@@ -715,6 +979,15 @@ export class Tracker {
       .sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
     for (const [id, at] of this.deleted)
       if (now - at >= 120_000) this.deleted.delete(id);
+    for (const node of this.sessions.values()) {
+      for (const [id, shell] of node.shells) {
+        if (
+          !shellOutstanding(shell) &&
+          now - (shell.end ?? shell.lastRunning) >= 120_000
+        )
+          node.shells.delete(id);
+      }
+    }
     return { connected, roots };
   }
 }

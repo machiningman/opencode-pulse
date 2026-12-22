@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
   OpenCode,
+  type JobShell,
   type OpenCodeClient,
   type SessionInfo,
   type SessionMessageInfo,
@@ -15,6 +16,9 @@ const types = [
   "session.moved",
   "session.renamed",
   "session.deleted",
+  "session.viewed",
+  "session.archived",
+  "session.unarchived",
   "session.agent.selected",
   "session.model.selected",
   "session.execution.started",
@@ -74,15 +78,54 @@ function options(signal: AbortSignal) {
   };
 }
 
+async function unreadRoots(client: OpenCodeClient, signal: AbortSignal) {
+  const unread: SessionInfo[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await optional(
+      client.session.list(
+        cursor
+          ? { cursor, limit: 100 }
+          : { parentID: null, archived: false, limit: 100 },
+        options(signal),
+      ),
+    );
+    if (!page) break;
+    for (const info of page.data) {
+      const { idle, busy, viewed, archived } = info.time;
+      if (
+        !info.parentID &&
+        archived === undefined &&
+        info.outcome === "succeeded" &&
+        idle !== undefined &&
+        idle >= (busy ?? 0) &&
+        idle > (viewed ?? 0)
+      )
+        unread.push(info);
+    }
+    if (page.cursor?.next === cursor) break;
+    cursor = page.cursor?.next ?? undefined;
+  } while (cursor && !signal.aborted);
+  return unread;
+}
+
 async function sample(
   client: OpenCodeClient,
   watched: string[],
   signal: AbortSignal,
   includeProjects: boolean,
   pendingJobs: ReturnType<Tracker["pendingJobs"]>,
+  tracker: Tracker,
 ): Promise<Sample> {
-  const [activeData, jobs, projects] = await Promise.all([
-    client.session.active(options(signal)),
+  const [shellState, jobs, projects, unread] = await Promise.all([
+    // A retained terminal job may still be admitting its result. Read activity
+    // after its listing so a resumed execution is not hidden by an older read.
+    optional(
+      client.experimental.job.list({ kind: "shell" }, options(signal)),
+    ).then(async (shellJobs) => ({
+      shellJobs,
+      activeData: await client.session.active(options(signal)),
+    })),
     optional(
       client.experimental.job.list(
         { kind: "subagent", status: "running" },
@@ -92,7 +135,9 @@ async function sample(
     includeProjects
       ? optional(client.project.list(undefined, options(signal)))
       : undefined,
+    includeProjects ? unreadRoots(client, signal) : [],
   ]);
+  const { activeData, shellJobs } = shellState;
   const active = new Set(Object.keys(activeData));
   if (jobs) {
     // Recover only the known dispatches missing from the running set. A worker can
@@ -122,10 +167,23 @@ async function sample(
   const jobSessions = (jobs ?? []).flatMap((job) =>
     job.kind === "subagent" ? [job.sessionID, job.childSessionID] : [],
   );
+  const shells = shellJobs?.filter(
+    (job): job is JobShell => job.kind === "shell" && job.persistent !== true,
+  );
+  for (const shell of shells ?? []) jobSessions.push(shell.sessionID);
+  const missing = shells && tracker.missingShellOwners(shells);
+  const deliveries: NonNullable<Sample["deliveries"]> = new Map();
   const sessions = new Map<string, SessionInfo>();
   const attempted = new Set<string>();
-  let batch = [...new Set([...active, ...jobSessions, ...watched])];
-  // Follow only ancestors of sessions with relevant work. Never scan the session catalog.
+  let batch = [
+    ...new Set([
+      ...active,
+      ...jobSessions,
+      ...watched,
+      ...(includeProjects ? tracker.completedRoots() : []),
+    ]),
+  ];
+  // Only active work and reconnect checks need individual session reads.
   while (batch.length && !signal.aborted) {
     const parents = new Set<string>();
     await each(batch, async (sessionID) => {
@@ -154,10 +212,14 @@ async function sample(
     const [forms, permissions, latest] = await Promise.all([
       optional(client.session.form.list(input, options(signal))),
       optional(client.permission.list(input, options(signal))),
-      active.has(sessionID)
+      active.has(sessionID) || missing?.has(sessionID)
         ? optional(
             client.message.list(
-              { ...input, limit: 1, order: "desc" },
+              {
+                ...input,
+                limit: missing?.has(sessionID) ? 20 : 1,
+                order: "desc",
+              },
               options(signal),
             ),
           )
@@ -168,16 +230,66 @@ async function sample(
       permissions: permissions?.map(({ id }) => id),
     });
     if (latest) messages.set(sessionID, latest.data[0]);
+    if (latest && missing?.has(sessionID)) {
+      // Keep only delivery identifiers and timestamps, never command output.
+      deliveries.set(
+        sessionID,
+        latest.data.flatMap((m) => {
+          if (m.type !== "synthetic" || m.metadata?.source !== "shell")
+            return [];
+          const { shellID, jobID } = m.metadata;
+          return typeof shellID === "string" && typeof jobID === "string"
+            ? [{ shellID, jobID, at: m.time.created }]
+            : [];
+        }),
+      );
+    }
   });
+  for (const info of unread)
+    if (!sessions.has(info.id)) sessions.set(info.id, info);
   return {
     active,
     sessions: [...sessions.values()],
     jobs,
+    shellJobs: shells,
+    deliveries,
     pending,
     messages,
     projects:
       projects && new Map(projects.map(({ id, canonical }) => [id, canonical])),
   };
+}
+
+// The only user-initiated write: acknowledge a specific root completion.
+// A 204 can also mean the server ignored a stale or invalid watermark.
+export async function markRead(
+  sessionID: string,
+  idle: number,
+): Promise<boolean> {
+  try {
+    const endpoint = await Service.discover();
+    if (!endpoint) return false;
+    const client = OpenCode.make({
+      baseUrl: endpoint.url,
+      headers: Service.headers(endpoint),
+    });
+    const request = { signal: AbortSignal.timeout(requestDeadline) };
+    const current = await client.session.get({ sessionID }, request);
+    if (
+      current.parentID ||
+      current.time.idle !== idle ||
+      (current.time.busy ?? 0) > idle
+    )
+      return false;
+    if ((current.time.viewed ?? -1) >= idle) return true;
+    await client.session.view({ sessionID, idle }, request);
+    const confirmed = await client.session.get({ sessionID }, request);
+    return (
+      (confirmed.time.viewed ?? -1) >= idle && confirmed.time.idle === idle
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Observe the local service without starting it, writing to it, or exposing connection details. */
@@ -249,6 +361,7 @@ export function monitor(emit: (value: Snapshot) => void): () => void {
             if (signal.aborted) return;
             inFlight = true;
             const checkpoint = tracker.checkpoint();
+            const sampledAt = Date.now();
             try {
               const state = await sample(
                 client,
@@ -256,9 +369,10 @@ export function monitor(emit: (value: Snapshot) => void): () => void {
                 signal,
                 initial,
                 tracker.pendingJobs(),
+                tracker,
               );
               if (signal.aborted) return;
-              tracker.reconcile(state, checkpoint, Date.now());
+              tracker.reconcile(state, checkpoint, Date.now(), sampledAt);
               initial = false;
               connected = true;
               retry = 750;
@@ -268,7 +382,9 @@ export function monitor(emit: (value: Snapshot) => void): () => void {
               connection.abort();
             } finally {
               inFlight = false;
-              const next = rerun ? 100 : pollInterval;
+              const next = rerun
+                ? 100
+                : Math.min(pollInterval, tracker.nextShellCheck(sampledAt));
               rerun = false;
               schedule(next);
             }

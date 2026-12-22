@@ -11,16 +11,30 @@ body:
       description: Include the release tag or source revision and the output of `opencode --version`.
     validations:
       required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did the problem occur?
+      options:
+        - Sessions or subagents
+        - Background commands
+        - Read status or dismissal
+        - Window, tray or display
+        - Installation or connection
+        - Other
+    validations:
+      required: true
   - type: textarea
     id: reproduce
     attributes:
       label: Steps to reproduce
-      description: Include the view mode and whether you use the local shared service.
+      description: Include the view mode, whether the shared service was running, and whether a primary agent or a nested worker was involved. Omit commands, prompts and private paths.
     validations:
       required: true
   - type: textarea
     id: result
     attributes:
       label: What did you expect, and what happened?
+      description: If a status looked wrong, compare what Pulse showed with the TUI and mention any recent reconnect.
     validations:
       required: true

@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { Bridge } from "./view.ts";
 const bridge: Bridge = {
+  markRead: (id, idle) => ipcRenderer.invoke("mark-read", id, idle),
   listen(fn) {
     const receive = (_: unknown, value: Parameters<typeof fn>[0]) => fn(value);
     ipcRenderer.on("state", receive);

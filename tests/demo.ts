@@ -1,4 +1,8 @@
 import { Tray } from "electron";
+let attempts = 0;
+export async function markRead() {
+  return ++attempts > 1;
+}
 import type { Row, Snapshot } from "../src/types.ts";
 export function monitor(emit: (s: Snapshot) => void) {
   let index = 0;
@@ -11,6 +15,8 @@ export function monitor(emit: (s: Snapshot) => void) {
   ): Row => ({
     id: String(index++),
     name,
+    workspace: name === "Robot Dynamics" ? "Robot Dynamics · solver" : name,
+    directory: name === "Robot Dynamics" ? "C:\\trees\\solver" : undefined,
     model:
       name === "programmer" ? "gpt-6-luna · xhigh" : "gpt-6.3-astra · medium",
     task,
@@ -19,6 +25,7 @@ export function monitor(emit: (s: Snapshot) => void) {
     children,
     start: Date.now() - [492, 225, 662, 754, 322, 121, 100][index - 1] * 1000,
     end: status === "finished" ? Date.now() - 32000 : undefined,
+    idle: status === "finished" ? Date.now() - 32000 : undefined,
   });
   emit({
     connected: true,

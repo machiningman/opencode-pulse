@@ -21,7 +21,14 @@ try {
     app.evaluate(({ BrowserWindow }) =>
       BrowserWindow.getAllWindows()[0].getBounds(),
     );
-  await page.getByText("Robot Dynamics").first().waitFor();
+  const heading = page.locator(".session > .row strong").first();
+  await heading.waitFor();
+  assert.equal(await heading.textContent(), "Refactor inverse kinematics");
+  assert.equal(await page.locator(".workspace").count(), 0);
+  assert.match(
+    await page.locator(".session > .row").first().getAttribute("title"),
+    /Robot Dynamics · solver\nC:\\trees\\solver/,
+  );
   assert.equal(await page.locator("header,.stats").count(), 0);
   await app.evaluate(({ Menu, screen }) => {
     // Playwright pointer events do not move the physical cursor between monitors.
@@ -49,7 +56,7 @@ try {
       item.click(item, BrowserWindow.getAllWindows()[0], {});
     }, label);
   };
-  await page.waitForFunction(() => innerHeight > 300 && innerHeight < 450);
+  await page.waitForFunction(() => innerHeight > 220 && innerHeight < 330);
   const initial = await bounds();
   await page.getByText("gpt-6-luna · xhigh").waitFor();
   await page.mouse.move(135, 43);
@@ -63,6 +70,16 @@ try {
   );
   assert.equal(await page.locator(".session > .row .model").count(), 0);
   await page.screenshot({ path: "dist/compact.png" });
+  assert.equal(
+    await page.locator(".session:has(> .finished)").evaluate((el) => {
+      const [, red, green, blue] =
+        getComputedStyle(el).backgroundColor.match(
+          /rgb\((\d+), (\d+), (\d+)\)/,
+        ) ?? [];
+      return +green > +red && +green > +blue;
+    }),
+    true,
+  );
   await choose("Detailed view");
   const trayMenu = async () =>
     app.evaluate(() => {
@@ -89,18 +106,20 @@ try {
     await choose(`Opacity/${value}%`);
     assert.equal(await opacity(app), value);
   }
-  await click("Collapse Robot Dynamics");
-  await page.waitForFunction((h) => innerHeight < h, initial.height);
+  await page.getByText("Robot Dynamics · solver").waitFor();
+  await click("Collapse Refactor inverse kinematics");
+  await page.waitForFunction(() => innerHeight < 350);
+  assert.equal(await page.getByText("Robot Dynamics · solver").count(), 0);
   await page.getByText("Refactor inverse kinematics").waitFor();
   assert.equal(await page.getByText("Editing solver.py").count(), 0);
-  await click("Expand Robot Dynamics");
+  await click("Expand Refactor inverse kinematics");
   await choose("Minimal view");
   await page.locator(".stats").waitFor();
   await page.waitForFunction(() => innerHeight < 50 && innerWidth < 200);
   assert.ok((await bounds()).width < 200);
   await page.screenshot({ path: "dist/mini.png" });
   await choose("Detailed view");
-  await page.getByText("Robot Dynamics").first().waitFor();
+  await page.getByText("Robot Dynamics · solver").waitFor();
   assert.equal((await bounds()).width, initial.width);
   await page.getByText("Editing solver.py").first().waitFor();
   await choose("Always on top");
@@ -111,11 +130,12 @@ try {
     false,
   );
   await choose("Always on top");
-  await click("Dismiss OpenCode");
-  assert.equal(
-    await page.getByRole("button", { name: "Dismiss OpenCode" }).count(),
-    0,
-  );
+  const dismiss = page.getByTitle("Mark as read and dismiss", { exact: true });
+  await dismiss.click();
+  await page.getByRole("alert").waitFor();
+  await dismiss.click();
+  await dismiss.waitFor({ state: "detached" });
+  assert.equal(await page.getByTitle("Mark as read and dismiss").count(), 0);
   await app.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows()[0];
     const rect = { ...win.getBounds(), width: 380, height: 250 };
@@ -168,6 +188,75 @@ try {
     [380, 250],
   );
   console.log("Preferences restored");
+  await restored.evaluate(({ BrowserWindow }) => {
+    const start = Date.now() - 45000;
+    BrowserWindow.getAllWindows()[0].webContents.send("state", {
+      mode: "detail",
+      connected: true,
+      pinned: true,
+      roots: [
+        {
+          id: "primary",
+          name: "Simulation",
+          start,
+          task: "Run simulation",
+          activity: "Background: simulate.py",
+          status: "background",
+          background: [{ name: "simulate.py", start }],
+          children: [],
+        },
+      ],
+    });
+  });
+  await page.getByText("Background: simulate.py").waitFor({ timeout: 3000 });
+  assert.equal(await page.locator(".session > .background").count(), 1);
+  assert.equal(
+    await page.getByRole("button", { name: "Dismiss Simulation" }).count(),
+    0,
+  );
+  await restored.evaluate(({ BrowserWindow }) => {
+    const start = Date.now() - 75000;
+    const worker = {
+      id: "child",
+      name: "programmer",
+      task: "Run benchmarks",
+      activity: "2 background scripts running",
+      status: "background",
+      start,
+      children: [],
+      background: [
+        { name: "bench.py", start },
+        { name: "check.ps1", start },
+      ],
+    };
+    BrowserWindow.getAllWindows()[0].webContents.send("state", {
+      mode: "detail",
+      connected: true,
+      pinned: true,
+      roots: [
+        {
+          id: "root",
+          name: "Example",
+          task: "Compare solvers",
+          status: "delegating",
+          activity: "Waiting for agents",
+          start,
+          children: [worker],
+        },
+      ],
+    });
+  });
+  await page
+    .getByText("2 background scripts running")
+    .waitFor({ timeout: 3000 });
+  assert.match(
+    await page.locator(".branch .row").getAttribute("title"),
+    /bench\.py · 01:\d\d\ncheck\.ps1 · 01:\d\d/,
+  );
+  await page.getByRole("button", { name: "Collapse Compare solvers" }).click();
+  await page
+    .getByText("Background", { exact: true })
+    .waitFor({ timeout: 3000 });
   await restored.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows()[0].webContents.send("state", {
       mode: "detail",

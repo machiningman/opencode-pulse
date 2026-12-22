@@ -1,6 +1,18 @@
 name: Feature request
 description: Suggest an improvement to Pulse.
 body:
+  - type: dropdown
+    id: view
+    attributes:
+      label: Which part of Pulse would change?
+      multiple: true
+      options:
+        - Minimal view
+        - Compact view
+        - Detailed view
+        - System tray or controls
+        - Session tracking
+        - Other
   - type: textarea
     id: problem
     attributes:

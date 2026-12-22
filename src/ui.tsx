@@ -6,6 +6,7 @@ import {
   CircleAlert,
   CircleHelp,
   CirclePause,
+  Clock3,
   CircleSlash,
   X,
   CornerDownRight,
@@ -27,6 +28,7 @@ declare global {
 const { move, measure, listen } = window.pulse;
 const labels = {
   working: "Working",
+  background: "Background",
   delegating: "Delegating",
   input: "Needs input",
   retrying: "Retrying",
@@ -38,6 +40,7 @@ const labels = {
 };
 const icons = {
   working: Activity,
+  background: Clock3,
   delegating: GitBranch,
   input: CirclePause,
   retrying: RefreshCw,
@@ -73,8 +76,55 @@ function duration(ms: number) {
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
 }
+function age(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
 function key(row: Row) {
   return row.id + ":" + row.start;
+}
+function dismissalKey(row: Row) {
+  return `${key(row)}:${row.idle}`;
+}
+function Dismiss({ row, hide }: { row: Row; hide: () => void }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState(false);
+  async function acknowledge() {
+    if (pending || row.idle === undefined) return;
+    setPending(true);
+    setError(false);
+    try {
+      if (await window.pulse.markRead(row.id, row.idle)) hide();
+      else setError(true);
+    } catch {
+      setError(true);
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <>
+      {error && (
+        <small
+          role="alert"
+          title="Could not confirm read status. Click × to retry."
+        >
+          Retry
+        </small>
+      )}
+      <button
+        title="Mark as read and dismiss"
+        aria-label={`Mark as read and dismiss: ${row.task}`}
+        disabled={pending}
+        onClick={acknowledge}
+      >
+        {pending ? <RefreshCw /> : <X />}
+      </button>
+    </>
+  );
 }
 function Branch({
   row: r,
@@ -93,13 +143,26 @@ function Branch({
   const status = fold ? visibleStatus(r) : r.status;
   const Icon = icons[status];
   const done = ["finished", "interrupted", "failed"].includes(r.status);
-  const title = [r.name, r.model, labels[r.status], r.task, r.activity]
+  const heading = root ? r.task || r.name : r.name;
+  const workspace = root ? r.workspace || r.name : undefined;
+  const title = [
+    heading,
+    workspace !== heading && workspace,
+    root && r.directory,
+    r.model,
+    labels[status],
+    !root && r.task,
+    r.activity,
+    ...(r.background ?? []).map(
+      (job) => `${job.name} · ${duration(now - job.start)}`,
+    ),
+  ]
     .filter(Boolean)
     .join("\n");
-  const showTask = r.task && r.task !== r.name && (root || detail);
+  const showTask = !root && r.task && r.task !== r.name && detail;
   const time =
     done && r.end
-      ? `${Math.max(0, Math.floor((now - r.end) / 1000))}s ago`
+      ? age(now - r.end)
       : r.start
         ? duration((r.end ?? now) - r.start)
         : "";
@@ -109,20 +172,25 @@ function Branch({
         <div className="top">
           {root &&
             action(
-              `${fold ? "Expand" : "Collapse"} ${r.name}`,
+              `${fold ? "Expand" : "Collapse"} ${heading}`,
               <ChevronRight className={fold ? "" : "open"} />,
               () => setFold(!fold),
             )}
           <Icon className="indicator" aria-label={labels[status]} />
-          <strong>{fold && showTask ? r.task : r.name}</strong>
+          <strong>{heading}</strong>
           {!root && r.model && <span className="model">{r.model}</span>}
           {!["working", "delegating"].includes(status) && (
             <small>{labels[status]}</small>
           )}
           <time>{time}</time>
-          {root && done && action(`Dismiss ${r.name}`, <X />, dismiss)}
+          {root && done && (
+            <Dismiss key={dismissalKey(r)} row={r} hide={dismiss} />
+          )}
         </div>
-        {!fold && showTask && <div className="task">{r.task}</div>}
+        {!fold && detail && workspace && workspace !== heading && (
+          <div className="workspace">{workspace}</div>
+        )}
+        {showTask && <div className="task">{r.task}</div>}
         {!fold && detail && r.activity && r.activity !== labels[r.status] && (
           <div className="activity">
             <CornerDownRight />
@@ -208,7 +276,7 @@ function App() {
   }, [connected, roots.length]);
   const rows = roots.filter(
     (r) =>
-      !hidden.includes(key(r)) ||
+      !hidden.includes(dismissalKey(r)) ||
       !["finished", "interrupted", "failed"].includes(r.status),
   );
   const mini = mode === "mini",
@@ -250,7 +318,7 @@ function App() {
             row={r}
             detail={detail}
             now={now}
-            dismiss={() => hide((h) => [...h.slice(-99), key(r)])}
+            dismiss={() => hide((h) => [...h.slice(-99), dismissalKey(r)])}
           />
         ))}
         {!rows.length && (

@@ -46,3 +46,23 @@ test("summarize root status without losing input or error counts", () => {
     [4, 1, 1, 1, 1, 1],
   );
 });
+test("a collapsed tree shows background work and counts it once", () => {
+  const status = visibleStatus({
+    status: "delegating",
+    children: [
+      {
+        status: "delegating",
+        children: [{ status: "background", children: [] }],
+      },
+    ],
+  });
+  assert.equal(status, "background");
+  assert.deepEqual(summary([status]), [1, 0, 0, 0, 0, 0]);
+  assert.equal(
+    visibleStatus({
+      status: "background",
+      children: [{ status: "input", children: [] }],
+    }),
+    "input",
+  );
+});

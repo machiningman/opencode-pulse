@@ -1,11 +1,211 @@
 import { deepEqual, equal } from "node:assert/strict";
 import { test } from "node:test";
 import type {
+  JobShell,
   OpenCodeEvent,
   SessionInfo,
   SessionMessageInfo,
 } from "@opencode/client";
 import { Tracker } from "../src/tracker.ts";
+
+function shell(
+  sessionID: string,
+  id: string,
+  started: number,
+  status: JobShell["status"] = "running",
+  completed?: number,
+): JobShell {
+  return {
+    kind: "shell",
+    sessionID,
+    id,
+    shellID: id,
+    command: "pwsh -File 'C:\\private\\secret.ps1' --token=secret",
+    title: "This command title is not a safe label",
+    status,
+    time: { started, completed },
+  };
+}
+
+test("keeps an idle owner and its ancestors open through concurrent background commands", () => {
+  const { send, create, roots, tracker } = setup();
+  const update = (job: JobShell) =>
+    send("experimental.job.updated", job.time.completed ?? job.time.started, {
+      info: job,
+    });
+  create("root", 1);
+  create("middle", 2, "root");
+  create("child", 3, "middle");
+  send("session.execution.started", 5, { sessionID: "root" });
+  send("session.execution.started", 6, { sessionID: "child" });
+  update(shell("child", "b", 16));
+  update(shell("child", "a", 15));
+  update({ ...shell("child", "persistent", 17), persistent: true });
+  send("session.execution.succeeded", 20, { sessionID: "child" });
+  send("session.execution.succeeded", 25, { sessionID: "root" });
+  const child = () => roots()[0].children[0].children[0];
+  equal(roots()[0].status, "delegating");
+  equal(roots()[0].end, undefined);
+  equal(child().status, "background");
+  equal(child().activity, "Waiting for 2 background commands");
+  deepEqual(child().background, [
+    { name: "Background command", start: 15 },
+    { name: "Background command", start: 16 },
+  ]);
+  update(shell("child", "a", 15, "cancelled", 30));
+  deepEqual(child().background, [{ name: "Background command", start: 16 }]);
+  const checkpoint = tracker.checkpoint();
+  update(shell("child", "b", 16, "error", 40));
+  tracker.reconcile(
+    { active: new Set(), sessions: [], shellJobs: [shell("child", "b", 16)] },
+    checkpoint,
+    45,
+  );
+  equal(child().background, undefined);
+  equal(child().status, "background"); // Terminal job, possible automatic resume.
+  equal(roots(5000, false)[0].end, undefined);
+  send("session.execution.started", 50, { sessionID: "child" });
+  equal(child().status, "working");
+  send("session.execution.succeeded", 60, { sessionID: "child" });
+  tracker.reconcile(
+    {
+      active: new Set(),
+      sessions: [info("child", { busy: 50, idle: 60 }, "succeeded", "middle")],
+      shellJobs: [],
+    },
+    tracker.checkpoint(),
+    2000,
+  );
+  equal(roots(2000)[0].end, 60);
+});
+
+test("an unconfirmed disappeared shell cannot release an older turn outcome", () => {
+  const { tracker, send, roots } = setup();
+  const previous = info("root", { busy: 10, idle: 30 }, "succeeded");
+  const observe = (at: number, shellJobs?: JobShell[], sessions = [previous]) =>
+    tracker.reconcile(
+      { active: new Set(), sessions, shellJobs },
+      tracker.checkpoint(),
+      at,
+    );
+  observe(40, [shell("root", "one", 20)]);
+  equal(roots()[0].status, "background");
+  observe(50); // Failed job read does not even prove absence.
+  equal(roots()[0].status, "background");
+  observe(60, []);
+  equal(roots(3000, false)[0].end, undefined);
+  observe(3000, []);
+  equal(roots(3000)[0].status, "unknown");
+  equal(roots(3000)[0].end, undefined);
+  observe(3010, [
+    shell("root", "one", 3005),
+    shell("root", "one", 20, "completed", 70),
+  ]);
+  send("experimental.job.updated", 3015, {
+    info: shell("root", "one", 20, "cancelled", 3015),
+  });
+  deepEqual(roots(3016)[0].background, [
+    { name: "Background command", start: 3005 },
+  ]);
+  observe(3020, [shell("root", "one", 3005, "completed", 3018)]);
+  equal(roots(5000)[0].end, undefined); // The timer alone proves nothing.
+  observe(5000, [shell("root", "one", 3005, "completed", 3018)]);
+  equal(roots(5000)[0].end, undefined); // The service still retains the result.
+  observe(5010, []);
+  equal(roots(5010)[0].end, 3018);
+});
+
+test("ignores terminal-only foreground shell events and persistent shell jobs", () => {
+  const { send, roots, tracker } = setup();
+  send("session.execution.started", 10, { sessionID: "root" });
+  send("experimental.job.updated", 15, {
+    info: shell("root", "foreground", 11, "completed", 15),
+  });
+  tracker.reconcile(
+    {
+      active: new Set(["root"]),
+      sessions: [],
+      shellJobs: [{ ...shell("root", "server", 12), persistent: true }],
+    },
+    tracker.checkpoint(),
+    17,
+  );
+  send("session.execution.succeeded", 20, { sessionID: "root" });
+  equal(roots()[0].status, "finished");
+  equal(roots()[0].end, 20);
+});
+
+test("reconnect recognizes a later completed turn even after a shell result is consumed", () => {
+  const { tracker, roots } = setup();
+  tracker.reconcile(
+    {
+      active: new Set(),
+      sessions: [info("root", { busy: 10, idle: 30 }, "succeeded")],
+      shellJobs: [shell("root", "fast", 20)],
+    },
+    tracker.checkpoint(),
+    40,
+  );
+  equal(roots()[0].status, "background");
+  tracker.resetObservations();
+  tracker.reconcile(
+    {
+      active: new Set(),
+      sessions: [info("root", { busy: 70, idle: 80 }, "succeeded")],
+      shellJobs: [],
+    },
+    tracker.checkpoint(),
+    90,
+  );
+  equal(roots(100, false)[0].end, undefined);
+  equal(roots()[0].status, "finished");
+  equal(roots()[0].end, 80);
+});
+
+test("a late background start cannot resurrect the same generation after terminal delivery", () => {
+  const { tracker, send, roots } = setup();
+  const checkpoint = tracker.checkpoint();
+  send("experimental.job.updated", 30, {
+    info: shell("root", "fast", 20, "completed", 30),
+  });
+  tracker.reconcile(
+    {
+      active: new Set(),
+      sessions: [info("root", { busy: 10, idle: 30 }, "succeeded")],
+      shellJobs: [shell("root", "fast", 20)],
+    },
+    checkpoint,
+    40,
+  );
+  equal(roots()[0].status, "background");
+  equal(roots()[0].background, undefined);
+  equal(roots()[0].end, undefined);
+});
+
+test("a reattached shell keeps blocking when its durable listing retains the original start", () => {
+  const { tracker, send, roots } = setup();
+  const previous = info("root", { busy: 10, idle: 30 }, "succeeded");
+  const observe = (at: number, job?: JobShell) =>
+    tracker.reconcile(
+      { active: new Set(), sessions: [previous], shellJobs: job ? [job] : [] },
+      tracker.checkpoint(),
+      at,
+    );
+  observe(40, shell("root", "reattach", 20));
+  tracker.resetObservations();
+  send("experimental.job.updated", 70, {
+    info: shell("root", "reattach", 70),
+  });
+  observe(80, shell("root", "reattach", 20));
+  equal(roots()[0].status, "background");
+  deepEqual(roots()[0].background, [{ name: "Background command", start: 20 }]);
+  observe(100, shell("root", "reattach", 20, "completed", 90));
+  equal(roots()[0].background, undefined);
+  observe(2000, shell("root", "reattach", 20, "completed", 90));
+  equal(roots(2000)[0].end, undefined);
+  observe(2100);
+  equal(roots(2100)[0].end, 90);
+});
 
 function event(
   type: string,
@@ -240,8 +440,50 @@ test("defers parent completion through active grandchildren and starts retention
   equal(roots(500_012)[0].end, 500_010);
   equal(roots(515_009)[0].children.length, 1);
   equal(roots(515_010)[0].children.length, 0);
-  equal(roots(620_010).length, 0);
+  equal(roots(620_010)[0].status, "finished");
+  send("session.viewed", 620_011, { sessionID: "root", idle: 10 });
   equal(tracker.snapshot(true, 620_011).roots.length, 0);
+});
+
+test("only a view of the latest completed turn clears a successful root", () => {
+  const { tracker, send, roots } = setup();
+  send("session.execution.started", 10, { sessionID: "root" });
+  send("session.execution.succeeded", 20, { sessionID: "root" });
+  const checkpoint = tracker.checkpoint();
+  send("session.viewed", 25, { sessionID: "root", idle: 20 });
+  tracker.reconcile(
+    {
+      active: new Set(),
+      sessions: [info("root", { busy: 10, idle: 20 }, "succeeded")],
+    },
+    checkpoint,
+    26,
+  );
+  equal(roots().length, 0);
+  send("session.execution.started", 30, { sessionID: "root" });
+  send("session.viewed", 31, { sessionID: "root", idle: 20 });
+  equal(roots()[0].status, "working");
+  send("session.execution.succeeded", 40, { sessionID: "root" });
+  send("session.viewed", 50, { sessionID: "root", idle: 20 });
+  equal(roots(86400000)[0].status, "finished");
+  tracker.reconcile(
+    {
+      active: new Set(),
+      sessions: [info("root", { busy: 30, idle: 40, viewed: 40 }, "succeeded")],
+    },
+    tracker.checkpoint(),
+    86400001,
+  );
+  equal(roots(86400001).length, 0);
+});
+
+test("reading a session does not remove its running background work", () => {
+  const { send, roots } = setup();
+  send("session.execution.started", 10, { sessionID: "root" });
+  send("experimental.job.updated", 15, { info: shell("root", "build", 15) });
+  send("session.execution.succeeded", 20, { sessionID: "root" });
+  send("session.viewed", 25, { sessionID: "root", idle: 20 });
+  equal(roots(900000)[0].status, "background");
 });
 
 test("retains failure and interruption separately and never mistakes idle for success", () => {
@@ -460,4 +702,85 @@ test("model follows the worker at startup and during model changes", () => {
     model: { providerID: "test", id: "actual", variant: "medium" },
   });
   equal(worker().model, "actual · medium");
+});
+test("same-turn success after reconnect requires the matching delivered result", () => {
+  const { tracker, roots } = setup();
+  tracker.reconcile(
+    {
+      active: new Set(["root"]),
+      sessions: [info("root", { busy: 10 })],
+      shellJobs: [shell("root", "run", 20)],
+    },
+    tracker.checkpoint(),
+    30,
+  );
+  const reconcile = (jobID: string, at: number) =>
+    tracker.reconcile(
+      {
+        active: new Set(),
+        sessions: [info("root", { busy: 10, idle: 70 }, "succeeded")],
+        shellJobs: [],
+        deliveries: new Map([["root", [{ jobID, shellID: "run", at }]]]),
+      },
+      tracker.checkpoint(),
+      100,
+    );
+  reconcile("other", 50);
+  equal(roots()[0].status, "unknown");
+  reconcile("run", 5);
+  equal(roots()[0].end, undefined);
+  reconcile("run", 50);
+  equal(roots()[0].status, "finished");
+});
+
+test("reattached terminal listing blocks until the service releases its result", () => {
+  const { tracker, send, roots } = setup();
+  const owner = info("root", { busy: 10, idle: 30 }, "succeeded");
+  const observe = (at: number, shellJobs: JobShell[]) =>
+    tracker.reconcile(
+      { active: new Set(), sessions: [owner], shellJobs },
+      tracker.checkpoint(),
+      at,
+    );
+  observe(40, [shell("root", "run", 20)]);
+  send("experimental.job.updated", 70, { info: shell("root", "run", 70) });
+  send("experimental.job.updated", 90, {
+    info: shell("root", "run", 70, "completed", 90),
+  });
+  observe(2000, [shell("root", "run", 20, "completed", 90)]);
+  equal(roots(2000)[0].end, undefined);
+  observe(2100, []);
+  equal(roots(2100)[0].end, 90);
+});
+test("root headings preserve full titles, directory context and live renames", () => {
+  const { tracker, send, roots } = setup();
+  const title = "Long title ".repeat(30).trim();
+  const session = (id: string, folder: string, title: string) => ({
+    ...info(id, { busy: 10 }),
+    title,
+    location: { directory: `C:\\trees\\${folder}` },
+  });
+  tracker.reconcile(
+    {
+      active: new Set(["a", "b"]),
+      sessions: [
+        session("a", "gpu-projector", title),
+        session("b", "reward", "Tune reward"),
+      ],
+      projects: new Map([["project-id", "C:\\code\\Robot"]]),
+    },
+    0,
+    20,
+  );
+  deepEqual(
+    roots().map((r) => [r.task, r.workspace, r.directory]),
+    [
+      [title, "Robot · gpu-projector", "C:\\trees\\gpu-projector"],
+      ["Tune reward", "Robot · reward", "C:\\trees\\reward"],
+    ],
+  );
+  send("session.renamed", 30, { sessionID: "a", title: "GPU performance" });
+  equal(roots()[0].task, "GPU performance");
+  send("session.renamed", 40, { sessionID: "a", title: " " });
+  equal(roots()[0].task, "Robot");
 });

@@ -9,7 +9,7 @@ import {
 } from "electron";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { monitor } from "./monitor.ts";
+import { monitor, markRead } from "./monitor.ts";
 import { fit, type Mode, type State } from "./view.ts";
 
 const asset = (file: string) => join(import.meta.dirname, file);
@@ -204,6 +204,22 @@ function start() {
     }
   });
   ipcMain.on("ready", update);
+  ipcMain.handle("mark-read", (event, id: string, idle: number) => {
+    if (
+      event.sender !== win.webContents ||
+      !snapshot.connected ||
+      !Number.isSafeInteger(idle)
+    )
+      return false;
+    const row = snapshot.roots.find((r) => r.id === id);
+    if (
+      !row ||
+      row.idle !== idle ||
+      !["finished", "failed", "interrupted"].includes(row.status)
+    )
+      return false;
+    return markRead(row.id, idle);
+  });
   ipcMain.on("measure", (_, m, width, height) => {
     if (m !== mode || !Number.isFinite(height) || !Number.isFinite(width))
       return;
